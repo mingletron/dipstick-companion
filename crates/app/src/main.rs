@@ -1,4 +1,7 @@
-//! DipStick Companion: a Mac window onto a NanoVNA running DipStick.
+//! DipStick Companion: a desktop window onto a NanoVNA running DipStick.
+
+// Release builds on Windows: no console window next to the app (debug builds keep it, for logs)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod worker;
 

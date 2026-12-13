@@ -1,0 +1,97 @@
+# Every push to main and every pull request: check, test and package on macOS, Windows and Linux.
+# A tag like v0.2.0 also publishes the packages as a GitHub release.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-latest }
+          - { name: Windows, os: windows-latest }
+          - { name: Linux, os: ubuntu-latest }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+      - name: Release build
+        run: cargo build --release
+
+      - name: Package (macOS .app)
+        if: runner.os == 'macOS'
+        run: |
+          scripts/bundle.sh
+          ditto -c -k --keepParent "dist/DipStick Companion.app" dist/DipStick-Companion-macos-arm64.zip
+
+      - name: Package (Windows .exe)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/dipstick-companion.exe "dist/DipStick Companion.exe"
+          Compress-Archive -Path "dist/DipStick Companion.exe", README.md, LICENSE -DestinationPath dist/DipStick-Companion-windows-x64.zip
+
+      - name: Package (Linux .deb and .tar.gz)
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb -p dipstick-companion --no-build --output dist/
+          mkdir -p staging/dipstick-companion
+          cp target/release/dipstick-companion packaging/linux/70-nanovna.rules packaging/linux/dipstick-companion.desktop README.md LICENSE staging/dipstick-companion/
+          tar -czf dist/dipstick-companion-linux-x86_64.tar.gz -C staging dipstick-companion
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dipstick-companion-${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.deb
+            dist/*.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true

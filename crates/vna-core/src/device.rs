@@ -1,7 +1,7 @@
 //! Finding the NanoVNA on USB and reading what it is.
 
 use crate::console::Console;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serialport::{SerialPort, SerialPortType};
 use std::time::Duration;
 
@@ -20,7 +20,8 @@ pub struct DeviceInfo {
     pub portrait: bool,      // DipStick draws in portrait
 }
 
-/// The serial port of the first NanoVNA plugged in. On macOS, the /dev/cu.* one.
+/// The serial port of the first NanoVNA plugged in: COM3 on Windows, /dev/ttyACM0 on Linux,
+/// /dev/cu.usbmodem… on macOS (which also lists a /dev/tty.* twin for the same port: skipped).
 pub fn find_port() -> Option<String> {
     serialport::available_ports()
         .ok()?
@@ -39,7 +40,7 @@ pub fn open(port_name: &str) -> Result<(Console<Box<dyn SerialPort>>, DeviceInfo
     let port = serialport::new(port_name, 115_200)
         .timeout(Duration::from_millis(200))
         .open()
-        .with_context(|| format!("can't open {port_name} (is another program using it?)"))?;
+        .map_err(|e| anyhow::anyhow!(open_error(port_name, &e)))?;
     let mut c = Console::new(port);
     c.sync()?;
     let mut info = parse_info(&c.text("info")?);
@@ -48,6 +49,23 @@ pub fn open(port_name: &str) -> Result<(Console<Box<dyn SerialPort>>, DeviceInfo
         info.version = c.text("version")?;
     }
     Ok((c, info))
+}
+
+/// Why a port wouldn't open, and what to do about it on this system.
+fn open_error(port: &str, e: &serialport::Error) -> String {
+    let denied = matches!(
+        e.kind(),
+        serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
+    );
+    let what = if cfg!(target_os = "linux") && denied {
+        "Your user isn't allowed to open it: install the udev rule from the README \
+         (or join the dialout group, uucp on Arch), then unplug the analyzer and plug it back in"
+    } else if cfg!(windows) && denied {
+        "Another program has it open (a terminal, NanoVNA-Saver, the DipStick install kit): close it"
+    } else {
+        "Is another program using it? Close any terminal or NanoVNA program that has it open"
+    };
+    format!("Can't open {port}: {e}. {what}.")
 }
 
 pub fn parse_info(s: &str) -> DeviceInfo {
