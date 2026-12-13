@@ -58,3 +58,7 @@ Set `RUST_LOG=dipstick_companion=debug` to log every sweep and device event to s
 
 Firmware backup, flash and verify (dfu-util's job today); calibration backup; remote control of the
 touch screen; signing and notarising for sharing the app.
+
+## License
+
+MIT: see [LICENSE](LICENSE).
