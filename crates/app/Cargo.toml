@@ -1,0 +1,14 @@
+[package]
+name = "dipstick-companion"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+eframe = "0.38.0"
+egui_plot = "0.39.0"
+env_logger = "0.11.13"
+log = "0.4.35"
+png = "0.18.1"
+rfd = "0.18.0"
+vna-core = { version = "0.1.0", path = "../vna-core" }

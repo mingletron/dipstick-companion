@@ -1,0 +1,8 @@
+[package]
+name = "vna-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+serialport = { version = "4.10.1", default-features = false }

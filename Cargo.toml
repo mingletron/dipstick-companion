@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/vna-core", "crates/app"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+lto = "thin"
