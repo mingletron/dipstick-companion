@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DipStick Companion
+GenericName=Antenna Analyzer
+Comment=Sweeps, SWR and Smith charts for a NanoVNA running DipStick
+Exec=dipstick-companion
+Terminal=false
+Categories=HamRadio;Utility;
+Keywords=NanoVNA;SWR;antenna;VNA;

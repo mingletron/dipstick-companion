@@ -1,0 +1,11 @@
+# NanoVNA (NanoVNA-D and DipStick firmware) for DipStick Companion.
+# Install to /etc/udev/rules.d/ (the .deb puts it in /lib/udev/rules.d/), then:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# and unplug the analyzer and plug it back in.
+#
+# 0483:5740 is the analyzer's USB serial port (ST's virtual COM port ID, which some other
+# STM32 boards use too). Let the logged-in user open it without joining dialout, and keep
+# ModemManager from sending it modem commands when it is plugged in.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+# 0483:df11 is update (DFU) mode, for flashing with dfu-util without sudo.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="df11", TAG+="uaccess"

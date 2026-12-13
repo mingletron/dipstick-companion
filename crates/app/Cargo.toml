@@ -3,6 +3,8 @@ name = "dipstick-companion"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+description = "Desktop companion for a NanoVNA running DipStick: sweeps, SWR and Smith charts, screenshots, .s1p export"
+repository = "https://github.com/mingletron/dipstick-companion"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -13,3 +15,20 @@ log = "0.4.35"
 png = "0.18.1"
 rfd = "0.18.0"
 vna-core = { version = "0.1.0", path = "../vna-core" }
+
+# Linux package: cargo install cargo-deb && cargo deb -p dipstick-companion
+[package.metadata.deb]
+maintainer = "Gareth Edwards <gareth@mingletron.com>"
+section = "hamradio"
+extended-description = """\
+Connects to a NanoVNA running DipStick (or NanoVNA-D) over USB: SWR, Smith, R + jX and \
+return loss charts with a marker, live sweeps, screenshots of the analyzer, Touchstone export. \
+Installs a udev rule so the analyzer's port can be opened without joining dialout, and \
+ModemManager leaves it alone."""
+maintainer-scripts = "../../packaging/linux/debian/"
+assets = [
+    ["target/release/dipstick-companion", "usr/bin/", "755"],
+    ["../../packaging/linux/dipstick-companion.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/70-nanovna.rules", "lib/udev/rules.d/", "644"],
+    ["../../README.md", "usr/share/doc/dipstick-companion/README.md", "644"],
+]
