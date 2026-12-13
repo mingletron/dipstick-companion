@@ -13,6 +13,11 @@ analyzer in with a USB data cable and it connects by itself.
 - **Charts:** SWR (with the 2:1 line), Smith (with the 2:1 circle), R + jX, return loss
 - **Marker:** click or drag on a chart; shows frequency, SWR, impedance and return loss.
   Best SWR and the 2:1 bandwidth are worked out for you
+- **Before and after:** freeze a sweep as a faded reference, trim the antenna, and sweep again over it;
+  shows how far the dip moved and whether the SWR got better
+- **Trim advisor:** set a target frequency (the band centre by default) and it says how much to shorten
+  or lengthen, as DipStick does, and the length to cut to if you enter the length now. Also shows where
+  X = 0, which isn't always where the SWR is lowest
 - **Screenshot** of the analyzer's screen (turned upright for DipStick's portrait layout), saved as PNG
 - **Export** the sweep as a Touchstone `.s1p` file
 - **Battery** voltage, read every 15 seconds

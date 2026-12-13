@@ -46,6 +46,11 @@ pub fn best_index(points: &[Point]) -> Option<usize> {
     (0..points.len()).min_by(|&a, &b| points[a].s11.swr().total_cmp(&points[b].s11.swr()))
 }
 
+/// Index of the point closest in frequency to `freq_hz`.
+pub fn nearest_index(points: &[Point], freq_hz: u32) -> Option<usize> {
+    (0..points.len()).min_by_key(|&i| points[i].freq_hz.abs_diff(freq_hz))
+}
+
 /// The lowest-SWR point.
 pub fn best(points: &[Point]) -> Option<&Point> {
     best_index(points).map(|i| &points[i])
@@ -114,6 +119,19 @@ mod tests {
     fn open_is_infinite() {
         assert!(g(1.0001, 0.0).swr().is_infinite());
         assert_eq!(g(1.0001, 0.0).return_loss_db(), 0.0);
+    }
+    #[test]
+    fn nearest_point() {
+        let pts: Vec<Point> = (0..5)
+            .map(|i| Point {
+                freq_hz: 400_000_000 + i * 10_000_000,
+                s11: g(0.0, 0.0),
+            })
+            .collect();
+        assert_eq!(nearest_index(&pts, 422_000_000), Some(2));
+        assert_eq!(nearest_index(&pts, 1), Some(0));
+        assert_eq!(nearest_index(&pts, u32::MAX), Some(4));
+        assert_eq!(nearest_index(&[], 1), None);
     }
     #[test]
     fn two_to_one_bandwidth() {

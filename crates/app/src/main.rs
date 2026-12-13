@@ -8,11 +8,14 @@ mod worker;
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{HLine, Legend, Line, Plot, PlotPoints, Points, VLine};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use vna_core::{bands::BANDS, rf, touchstone, DeviceInfo, Point, Screen};
+use vna_core::{bands::BANDS, rf, touchstone, trim, DeviceInfo, Point, Screen};
 use worker::{Cmd, Event};
 
 const Z0: f64 = 50.0;
 const SWR_TOP: f64 = 10.0;
+const ORANGE: Color32 = Color32::from_rgb(240, 150, 40);
+const BLUE: Color32 = Color32::from_rgb(90, 160, 240);
+const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(
@@ -57,6 +60,13 @@ struct App {
     marker: Option<usize>,
     view: View,
     screen: Option<(Screen, egui::TextureHandle)>,
+    /// A frozen sweep, drawn faded behind the live one for before/after comparison.
+    reference: Option<Vec<Point>>,
+    target_mhz: String,
+    /// Element length now, in whatever unit the user likes; optional.
+    length_now: String,
+    /// Trim from the marker instead of the lowest SWR.
+    dip_from_marker: bool,
 }
 
 impl App {
@@ -82,6 +92,10 @@ impl App {
             marker: None,
             view: View::Swr,
             screen: None,
+            reference: None,
+            target_mhz: mhz(band_centre(5)),
+            length_now: String::new(),
+            dip_from_marker: false,
         }
     }
 
@@ -113,9 +127,24 @@ impl App {
             Event::Sweep { points, ms } => {
                 self.busy = false;
                 self.sweep_ms = ms;
-                if self.marker.is_none_or(|m| m >= points.len()) {
-                    self.marker = rf::best_index(&points);
-                }
+                // keep the marker on the same frequency, not the same point number,
+                // so it stays put when the range or point count changes
+                // (one outside the new range goes to the best SWR instead)
+                let inside = |f: &u32| {
+                    points
+                        .first()
+                        .zip(points.last())
+                        .is_some_and(|(a, b)| (a.freq_hz..=b.freq_hz).contains(f))
+                };
+                let at = self
+                    .marker
+                    .and_then(|m| self.sweep.get(m))
+                    .map(|p| p.freq_hz)
+                    .filter(inside);
+                self.marker = match at {
+                    Some(f) => rf::nearest_index(&points, f),
+                    None => rf::best_index(&points),
+                };
                 self.sweep = points;
                 if self.live {
                     self.request_sweep();
@@ -227,6 +256,180 @@ impl App {
     }
 }
 
+impl App {
+    fn reference_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Reference");
+        ui.horizontal(|ui| {
+            if ui
+                .button("Freeze this sweep")
+                .on_hover_text("Keep this sweep on the charts, faded, to compare later sweeps with")
+                .clicked()
+            {
+                self.reference = Some(self.sweep.clone());
+            }
+            if ui
+                .add_enabled(self.reference.is_some(), egui::Button::new("Clear"))
+                .clicked()
+            {
+                self.reference = None;
+            }
+        });
+        let Some(reference) = &self.reference else {
+            ui.label(
+                RichText::new(
+                    "Freeze a sweep before you trim, then sweep again to see what moved.",
+                )
+                .small()
+                .weak(),
+            );
+            return;
+        };
+        if let (Some(was), Some(now)) = (trim::best_dip(reference), trim::best_dip(&self.sweep)) {
+            egui::Grid::new("vsref").num_columns(2).show(ui, |ui| {
+                ui.label("Dip");
+                ui.label(format!(
+                    "{:.3} → {:.3} MHz",
+                    was.freq_hz / 1e6,
+                    now.freq_hz / 1e6
+                ));
+                ui.end_row();
+                ui.label("Moved");
+                ui.label(format!("{:+.3} MHz", (now.freq_hz - was.freq_hz) / 1e6));
+                ui.end_row();
+                ui.label("Best SWR");
+                let better = now.swr < was.swr;
+                ui.label(format!("{} → {}", fmt_swr(was.swr), fmt_swr(now.swr)));
+                ui.end_row();
+                ui.label("");
+                if (now.swr - was.swr).abs() < 0.01 {
+                    ui.label(RichText::new("about the same").weak());
+                } else if better {
+                    ui.colored_label(GREEN, "better");
+                } else {
+                    ui.colored_label(ORANGE, "worse");
+                }
+                ui.end_row();
+            });
+        }
+    }
+
+    fn trim_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Trim");
+        egui::Grid::new("trim").num_columns(2).show(ui, |ui| {
+            ui.label("Target MHz");
+            ui.add(egui::TextEdit::singleline(&mut self.target_mhz).desired_width(110.0));
+            ui.end_row();
+            ui.label("Dip at");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.dip_from_marker, false, "Best SWR");
+                ui.selectable_value(&mut self.dip_from_marker, true, "Marker");
+            });
+            ui.end_row();
+            ui.label("Length now");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.length_now)
+                    .hint_text("optional")
+                    .desired_width(110.0),
+            );
+            ui.end_row();
+        });
+        let dip = if self.dip_from_marker {
+            self.marker
+                .and_then(|i| self.sweep.get(i))
+                .map(|p| trim::Dip {
+                    freq_hz: p.freq_hz as f64,
+                    swr: p.s11.swr(),
+                    at_edge: false,
+                })
+        } else {
+            trim::best_dip(&self.sweep)
+        };
+        let (Some(dip), Some(target)) = (dip, parse_pos(&self.target_mhz)) else {
+            ui.label(RichText::new("Enter a target frequency in MHz.").weak());
+            return;
+        };
+        let a = trim::Advice::new(dip, target * 1e6);
+        let pct = a.change.abs() * 100.0;
+        if a.on_target() {
+            ui.label(RichText::new("ON TARGET").strong().size(20.0).color(GREEN));
+        } else if a.change < 0.0 {
+            ui.label(
+                RichText::new(format!("SHORTEN {pct:.1}%"))
+                    .strong()
+                    .size(20.0)
+                    .color(ORANGE),
+            );
+        } else {
+            ui.label(
+                RichText::new(format!("LENGTHEN {pct:.1}%"))
+                    .strong()
+                    .size(20.0)
+                    .color(BLUE),
+            );
+        }
+        ui.label(format!(
+            "Dip {:.3} MHz is {:.3} MHz {} the target",
+            dip.freq_hz / 1e6,
+            a.offset_hz().abs() / 1e6,
+            if a.offset_hz() < 0.0 {
+                "below"
+            } else {
+                "above"
+            }
+        ));
+        if let Some(now) = parse_pos(&self.length_now).filter(|_| !a.on_target()) {
+            let new = a.new_length(now);
+            ui.label(
+                RichText::new(if new < now {
+                    format!("Cut to {new:.1} (take off {:.1})", now - new)
+                } else {
+                    format!("Extend to {new:.1} (add {:.1})", new - now)
+                })
+                .strong(),
+            );
+        }
+        if dip.at_edge {
+            ui.colored_label(
+                ORANGE,
+                "The dip is at the edge of the sweep: widen it to find the real one.",
+            );
+        }
+        let res = trim::resonances(&self.sweep, Z0);
+        match res.iter().filter(|r| r.series).min_by(|x, y| {
+            (x.freq_hz - a.target_hz)
+                .abs()
+                .total_cmp(&(y.freq_hz - a.target_hz).abs())
+        }) {
+            Some(r) => ui.label(format!(
+                "X = 0 at {:.3} MHz, R {:.0} Ω",
+                r.freq_hz / 1e6,
+                r.r_ohms
+            )),
+            None => ui.label(RichText::new("No series resonance (X = 0) in this sweep").weak()),
+        };
+        ui.label(
+            RichText::new(
+                "Length scales by dip ÷ target. For a dipole, take half off each leg; \
+                 with traps or loading coils, trim in small steps and sweep again.",
+            )
+            .small()
+            .weak(),
+        );
+    }
+}
+
+fn band_centre(i: usize) -> u32 {
+    let b = &BANDS[i];
+    b.lo_hz + (b.hi_hz - b.lo_hz) / 2
+}
+
+fn parse_pos(s: &str) -> Option<f64> {
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
 fn mhz(hz: u32) -> String {
     let s = format!("{:.6}", hz as f64 / 1e6);
     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -288,140 +491,153 @@ impl eframe::App for App {
             .resizable(false)
             .exact_size(250.0)
             .show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.heading("Sweep");
-                egui::ComboBox::from_label("Band")
-                    .selected_text(self.band.map_or("Custom", |b| BANDS[b].name))
-                    .show_ui(ui, |ui| {
-                        for (i, b) in BANDS.iter().enumerate() {
-                            if ui.selectable_label(self.band == Some(i), b.name).clicked() {
-                                self.band = Some(i);
-                                let (lo, hi) = b.view();
-                                self.start_mhz = mhz(lo);
-                                self.stop_mhz = mhz(hi);
-                            }
-                        }
-                    });
-                egui::Grid::new("range").num_columns(2).show(ui, |ui| {
-                    ui.label("Start MHz");
-                    if ui.text_edit_singleline(&mut self.start_mhz).changed() {
-                        self.band = None;
-                    }
-                    ui.end_row();
-                    ui.label("Stop MHz");
-                    if ui.text_edit_singleline(&mut self.stop_mhz).changed() {
-                        self.band = None;
-                    }
-                    ui.end_row();
-                    ui.label("Points");
-                    let max = self.device.as_ref().map_or(201, |d| d.max_points);
-                    egui::ComboBox::from_id_salt("pts")
-                        .selected_text(self.points.to_string())
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(6.0);
+                    ui.heading("Sweep");
+                    egui::ComboBox::from_label("Band")
+                        .selected_text(self.band.map_or("Custom", |b| BANDS[b].name))
                         .show_ui(ui, |ui| {
-                            for p in [51u16, 101, 201, 401].into_iter().filter(|&p| p <= max) {
-                                ui.selectable_value(&mut self.points, p, p.to_string());
+                            for (i, b) in BANDS.iter().enumerate() {
+                                if ui.selectable_label(self.band == Some(i), b.name).clicked() {
+                                    self.band = Some(i);
+                                    let (lo, hi) = b.view();
+                                    self.start_mhz = mhz(lo);
+                                    self.stop_mhz = mhz(hi);
+                                    self.target_mhz = mhz(band_centre(i));
+                                }
                             }
                         });
-                    ui.end_row();
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            connected && !self.busy && !self.live,
-                            egui::Button::new("Sweep"),
-                        )
-                        .clicked()
-                    {
-                        self.request_sweep();
-                    }
-                    let was = self.live;
-                    ui.add_enabled(connected, egui::Checkbox::new(&mut self.live, "Live"));
-                    if self.live && !was && !self.busy {
-                        self.request_sweep();
-                    }
-                    if !self.live && was {
-                        let _ = self.cmds.send(Cmd::Resume);
-                    }
-                });
-                ui.label(
-                    RichText::new(
-                        "Sweeps use the calibration DipStick has loaded for the band it's on.",
-                    )
-                    .small()
-                    .weak(),
-                );
-
-                ui.separator();
-                ui.heading("Reading");
-                if let Some(i) = self.marker.filter(|&i| i < self.sweep.len()) {
-                    let p = self.sweep[i];
-                    let (r, x) = p.s11.impedance(Z0);
-                    egui::Grid::new("marker").num_columns(2).show(ui, |ui| {
-                        ui.label("Marker");
-                        ui.label(format!("{} MHz", mhz(p.freq_hz)));
+                    egui::Grid::new("range").num_columns(2).show(ui, |ui| {
+                        ui.label("Start MHz");
+                        if ui.text_edit_singleline(&mut self.start_mhz).changed() {
+                            self.band = None;
+                        }
                         ui.end_row();
-                        ui.label("SWR");
-                        ui.label(RichText::new(fmt_swr(p.s11.swr())).strong().size(18.0));
+                        ui.label("Stop MHz");
+                        if ui.text_edit_singleline(&mut self.stop_mhz).changed() {
+                            self.band = None;
+                        }
                         ui.end_row();
-                        ui.label("Z");
-                        ui.label(format!(
-                            "{r:.1} {} j{:.1} Ω",
-                            if x < 0.0 { "−" } else { "+" },
-                            x.abs()
-                        ));
-                        ui.end_row();
-                        ui.label("Return loss");
-                        ui.label(format!("{:.1} dB", p.s11.return_loss_db()));
+                        ui.label("Points");
+                        let max = self.device.as_ref().map_or(201, |d| d.max_points);
+                        egui::ComboBox::from_id_salt("pts")
+                            .selected_text(self.points.to_string())
+                            .show_ui(ui, |ui| {
+                                for p in [51u16, 101, 201, 401].into_iter().filter(|&p| p <= max) {
+                                    ui.selectable_value(&mut self.points, p, p.to_string());
+                                }
+                            });
                         ui.end_row();
                     });
-                    let mut m = i;
-                    if ui
-                        .add(egui::Slider::new(&mut m, 0..=self.sweep.len() - 1).show_value(false))
-                        .changed()
-                    {
-                        self.marker = Some(m);
-                    }
-                    if let Some(b) = rf::best(&self.sweep) {
-                        ui.label(format!(
-                            "Best SWR {} at {} MHz",
-                            fmt_swr(b.s11.swr()),
-                            mhz(b.freq_hz)
-                        ));
-                    }
-                    match rf::bandwidth(&self.sweep, 2.0) {
-                        Some((lo, hi)) => ui.label(format!(
-                            "2:1 from {:.3} to {:.3} MHz ({:.0} kHz)",
-                            lo / 1e6,
-                            hi / 1e6,
-                            (hi - lo) / 1e3
-                        )),
-                        None => ui.label("Nowhere below 2:1"),
-                    };
-                    if ui.button("Marker to best SWR").clicked() {
-                        self.marker = rf::best_index(&self.sweep);
-                    }
-                } else {
-                    ui.label(RichText::new("No sweep yet.").weak());
-                }
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.sweep.is_empty(), egui::Button::new("Export .s1p…"))
-                        .clicked()
-                    {
-                        self.export_s1p();
-                    }
-                    if ui
-                        .add_enabled(
-                            connected && !self.busy && !self.live,
-                            egui::Button::new("Screenshot"),
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                connected && !self.busy && !self.live,
+                                egui::Button::new("Sweep"),
+                            )
+                            .clicked()
+                        {
+                            self.request_sweep();
+                        }
+                        let was = self.live;
+                        ui.add_enabled(connected, egui::Checkbox::new(&mut self.live, "Live"));
+                        if self.live && !was && !self.busy {
+                            self.request_sweep();
+                        }
+                        if !self.live && was {
+                            let _ = self.cmds.send(Cmd::Resume);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Sweeps use the calibration DipStick has loaded for the band it's on.",
                         )
-                        .clicked()
-                        && self.cmds.send(Cmd::Capture).is_ok()
-                    {
-                        self.busy = true;
+                        .small()
+                        .weak(),
+                    );
+
+                    ui.separator();
+                    ui.heading("Reading");
+                    if let Some(i) = self.marker.filter(|&i| i < self.sweep.len()) {
+                        let p = self.sweep[i];
+                        let (r, x) = p.s11.impedance(Z0);
+                        egui::Grid::new("marker").num_columns(2).show(ui, |ui| {
+                            ui.label("Marker");
+                            ui.label(format!("{} MHz", mhz(p.freq_hz)));
+                            ui.end_row();
+                            ui.label("SWR");
+                            ui.label(RichText::new(fmt_swr(p.s11.swr())).strong().size(18.0));
+                            ui.end_row();
+                            ui.label("Z");
+                            ui.label(format!(
+                                "{r:.1} {} j{:.1} Ω",
+                                if x < 0.0 { "−" } else { "+" },
+                                x.abs()
+                            ));
+                            ui.end_row();
+                            ui.label("Return loss");
+                            ui.label(format!("{:.1} dB", p.s11.return_loss_db()));
+                            ui.end_row();
+                        });
+                        let mut m = i;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut m, 0..=self.sweep.len() - 1)
+                                    .show_value(false),
+                            )
+                            .changed()
+                        {
+                            self.marker = Some(m);
+                        }
+                        if let Some(b) = rf::best(&self.sweep) {
+                            ui.label(format!(
+                                "Best SWR {} at {} MHz",
+                                fmt_swr(b.s11.swr()),
+                                mhz(b.freq_hz)
+                            ));
+                        }
+                        match rf::bandwidth(&self.sweep, 2.0) {
+                            Some((lo, hi)) => ui.label(format!(
+                                "2:1 from {:.3} to {:.3} MHz ({:.0} kHz)",
+                                lo / 1e6,
+                                hi / 1e6,
+                                (hi - lo) / 1e3
+                            )),
+                            None => ui.label("Nowhere below 2:1"),
+                        };
+                        if ui.button("Marker to best SWR").clicked() {
+                            self.marker = rf::best_index(&self.sweep);
+                        }
+                    } else {
+                        ui.label(RichText::new("No sweep yet.").weak());
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.sweep.is_empty(), egui::Button::new("Export .s1p…"))
+                            .clicked()
+                        {
+                            self.export_s1p();
+                        }
+                        if ui
+                            .add_enabled(
+                                connected && !self.busy && !self.live,
+                                egui::Button::new("Screenshot"),
+                            )
+                            .clicked()
+                            && self.cmds.send(Cmd::Capture).is_ok()
+                        {
+                            self.busy = true;
+                        }
+                    });
+
+                    if !self.sweep.is_empty() {
+                        ui.separator();
+                        self.reference_ui(ui);
+                        ui.separator();
+                        self.trim_ui(ui);
                     }
                 });
             });
@@ -457,7 +673,11 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.view, View::Rx, "R + jX");
                 ui.selectable_value(&mut self.view, View::ReturnLoss, "Return loss");
             });
-            if let Some(i) = charts::show(ui, self.view, &self.sweep, self.marker) {
+            let overlay = charts::Overlay {
+                reference: self.reference.as_deref(),
+                target_mhz: parse_pos(&self.target_mhz),
+            };
+            if let Some(i) = charts::show(ui, self.view, &self.sweep, self.marker, &overlay) {
                 self.marker = Some(i);
             }
         });
@@ -467,20 +687,38 @@ impl eframe::App for App {
 mod charts {
     use super::*;
 
+    /// What's drawn over the sweep besides the marker.
+    pub struct Overlay<'a> {
+        pub reference: Option<&'a [Point]>,
+        pub target_mhz: Option<f64>,
+    }
+
+    const FADED: Color32 = Color32::from_gray(140);
+
     /// Draws the chosen chart; returns a new marker index if the user clicked or dragged on it.
     pub fn show(
         ui: &mut egui::Ui,
         view: View,
         sweep: &[Point],
         marker: Option<usize>,
+        overlay: &Overlay,
     ) -> Option<usize> {
         if view == View::Smith {
-            return smith(ui, sweep, marker);
+            return smith(ui, sweep, marker, overlay.reference);
         }
         let f = |p: &Point| p.freq_hz as f64 / 1e6;
         let series = |g: &dyn Fn(&Point) -> f64| -> PlotPoints {
             sweep.iter().map(|p| [f(p), g(p)]).collect()
         };
+        let faded = |name: &str, g: &dyn Fn(&Point) -> f64| -> Option<Line> {
+            let r = overlay.reference?;
+            let pts: PlotPoints = r.iter().map(|p| [f(p), g(p)]).collect();
+            Some(Line::new(name, pts).color(FADED).width(1.5))
+        };
+        let swr = |p: &Point| p.s11.swr().min(SWR_TOP);
+        let r_of = |p: &Point| p.s11.impedance(Z0).0.clamp(-2000.0, 2000.0);
+        let x_of = |p: &Point| p.s11.impedance(Z0).1.clamp(-2000.0, 2000.0);
+        let rl = |p: &Point| -p.s11.return_loss_db().min(60.0);
         let marker_f = marker.and_then(|i| sweep.get(i)).map(f);
         let plot = Plot::new(("chart", view as u8))
             .x_axis_label("MHz")
@@ -492,6 +730,28 @@ mod charts {
             _ => plot.include_y(0.0).y_axis_label("dB"),
         };
         let resp = plot.show(ui, |pu| {
+            let refs = match view {
+                View::Swr => vec![faded("Reference", &swr)],
+                View::Rx => vec![faded("Reference R", &r_of), faded("Reference X", &x_of)],
+                _ => vec![faded("Reference", &rl)],
+            };
+            for line in refs.into_iter().flatten() {
+                pu.line(line);
+            }
+            // only inside the sweep: a typo'd target mustn't stretch the axis to it
+            let in_sweep = |t: f64| {
+                sweep
+                    .first()
+                    .zip(sweep.last())
+                    .is_some_and(|(a, b)| (f(a)..=f(b)).contains(&t))
+            };
+            if let Some(t) = overlay.target_mhz.filter(|&t| in_sweep(t)) {
+                pu.vline(
+                    VLine::new("Target", t)
+                        .color(GREEN)
+                        .style(egui_plot::LineStyle::dashed_dense()),
+                );
+            }
             match view {
                 View::Swr => {
                     pu.hline(
@@ -499,31 +759,13 @@ mod charts {
                             .color(Color32::from_rgb(200, 160, 40))
                             .style(egui_plot::LineStyle::dashed_loose()),
                     );
-                    pu.line(Line::new("SWR", series(&|p| p.s11.swr().min(SWR_TOP))).width(2.0));
+                    pu.line(Line::new("SWR", series(&swr)).width(2.0));
                 }
                 View::Rx => {
-                    pu.line(
-                        Line::new(
-                            "R",
-                            series(&|p| p.s11.impedance(Z0).0.clamp(-2000.0, 2000.0)),
-                        )
-                        .width(2.0),
-                    );
-                    pu.line(
-                        Line::new(
-                            "X",
-                            series(&|p| p.s11.impedance(Z0).1.clamp(-2000.0, 2000.0)),
-                        )
-                        .width(2.0),
-                    );
+                    pu.line(Line::new("R", series(&r_of)).width(2.0));
+                    pu.line(Line::new("X", series(&x_of)).width(2.0));
                 }
-                _ => pu.line(
-                    Line::new(
-                        "Return loss",
-                        series(&|p| -p.s11.return_loss_db().min(60.0)),
-                    )
-                    .width(2.0),
-                ),
+                _ => pu.line(Line::new("Return loss", series(&rl)).width(2.0)),
             }
             if let Some(x) = marker_f {
                 pu.vline(VLine::new("Marker", x).color(Color32::from_rgb(230, 80, 80)));
@@ -542,7 +784,12 @@ mod charts {
         None
     }
 
-    fn smith(ui: &mut egui::Ui, sweep: &[Point], marker: Option<usize>) -> Option<usize> {
+    fn smith(
+        ui: &mut egui::Ui,
+        sweep: &[Point],
+        marker: Option<usize>,
+        reference: Option<&[Point]>,
+    ) -> Option<usize> {
         let grid = Color32::from_gray(90);
         let circle = |cx: f64, cy: f64, r: f64| -> Vec<[f64; 2]> {
             (0..=180)
@@ -592,6 +839,10 @@ mod charts {
                         .color(Color32::from_rgb(200, 160, 40))
                         .style(egui_plot::LineStyle::dashed_loose()),
                 );
+                if let Some(r) = reference {
+                    let trace: PlotPoints = r.iter().map(|p| [p.s11.re, p.s11.im]).collect();
+                    pu.line(Line::new("Reference", trace).color(FADED).width(1.5));
+                }
                 let trace: PlotPoints = sweep.iter().map(|p| [p.s11.re, p.s11.im]).collect();
                 pu.line(Line::new("S11", trace).width(2.0));
                 if let Some(p) = marker.and_then(|i| sweep.get(i)) {

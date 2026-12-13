@@ -6,6 +6,7 @@ pub mod console;
 pub mod device;
 pub mod rf;
 pub mod touchstone;
+pub mod trim;
 
 pub use console::{Console, Screen};
 pub use device::{find_port, open, DeviceInfo};
