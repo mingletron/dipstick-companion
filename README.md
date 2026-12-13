@@ -4,10 +4,11 @@ A desktop app for macOS, Windows and Linux, for a NanoVNA running
 [DipStick](https://github.com/HamRadioDude/NanoVNA-DipStick) (or stock NanoVNA-D). Plug the
 analyzer in with a USB data cable and it connects by itself.
 
-![DipStick Companion sweeping a UHF antenna from 400 to 480 MHz on a NanoVNA-H4, with the analyzer's own DipStick screen alongside](docs/screenshot-70cm.jpg)
+![DipStick Companion on a NanoVNA-H4: a UHF antenna's SWR from 390 to 480 MHz over a faded reference sweep, with the trim advisor saying shorten 6.5% for a 435 MHz target](docs/screenshot-70cm.jpg)
 
-*A UHF antenna swept from 400 to 480 MHz on a NanoVNA-H4. The marker sits on the best SWR (2.89 at
-470 MHz); alongside is the analyzer's own DipStick screen on the 70 cm band, suggesting it be shortened.*
+*A UHF antenna on a NanoVNA-H4. The band sweep was frozen as the reference (grey), then swept again
+wider (red). For a 435 MHz target (green), the trim advisor says to shorten it by 6.5%: an element
+16.4 long now should be cut to 15.3.*
 
 - **Sweep** any band preset or range, once or live (about five sweeps a second at 101 points on an H4)
 - **Charts:** SWR (with the 2:1 line), Smith (with the 2:1 circle), R + jX, return loss
